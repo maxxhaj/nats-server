@@ -1642,6 +1642,114 @@ func TestSublistReverseMatchWider(t *testing.T) {
 	verifyMember(r.psubs, sub, t)
 }
 
+// reverseMatchOverlaps is a brute-force reference: it reports whether two
+// subjects (either of which may contain wildcards) can match a common literal
+// subject. '*' matches exactly one token, '>' matches one or more tokens.
+func reverseMatchOverlaps(a, b string) bool {
+	at, bt := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; ; i++ {
+		if i == len(at) || i == len(bt) {
+			// Both exhausted at the same time is a match; otherwise one side
+			// ran out and the other still has tokens (no literal can match).
+			return i == len(at) && i == len(bt)
+		}
+		if at[i] == ">" || bt[i] == ">" {
+			// '>' needs at least one token on the other side, which is
+			// guaranteed here since we are at index i < both lengths.
+			return true
+		}
+		if at[i] == "*" || bt[i] == "*" || at[i] == bt[i] {
+			continue
+		}
+		return false
+	}
+}
+
+func TestSublistReverseMatchWildcardAllowed(t *testing.T) {
+	subjects := []string{
+		"foo", "bar", "baz",
+		"foo.bar", "foo.baz", "foo.*", "*.bar", "*.*", "foo.>", "*.>", ">",
+		"bar.*", "a.*", "b.*", "a.b.c", "a.*.c", "a.b.*", "*.b.c", "a.>",
+		"*.*.*", "*.*.>", "foo.*.bar", "*.foo", "*.foo.>", "foo.bar.baz",
+		"*.*.*.*", "a.*.*.d", "a.b.c.d", "a.b.>",
+	}
+	queries := []string{
+		"foo", "bar", "baz", "x", "*", ">",
+		"foo.bar", "foo.*", "*.foo", "*.*", "*.bar", "bar.*", "b.*", "a.*",
+		"foo.>", "*.>", "bar.*.baz", "a.b", "a.b.c", "a.b.*", "a.*.c",
+		"*.*.*", "*.*.>", "a.*.*", "a.b.c.d", "a.*.*.d", "x.y.z",
+		"foo.bar.baz", "foo.*.bar", "*.foo.bar", "*.b.c", "a.>", "a.b.>",
+	}
+
+	// Each case is an allowed set and a subscription to check. Expected
+	// results are computed with the brute-force reference, so the table is a
+	// sanity check on the reference itself as well.
+	s := NewSublistWithCache()
+	subs := make(map[string]*subscription, len(subjects))
+	for _, subj := range subjects {
+		sub := newSub(subj)
+		subs[subj] = sub
+		s.Insert(sub)
+	}
+
+	for _, q := range queries {
+		var want []*subscription
+		for _, subj := range subjects {
+			if reverseMatchOverlaps(subj, q) {
+				want = append(want, subs[subj])
+			}
+		}
+		r := s.ReverseMatch(q)
+		if len(r.psubs) != len(want) {
+			t.Fatalf("ReverseMatch(%q): got %d subs, want %d", q, len(r.psubs), len(want))
+		}
+		for _, w := range want {
+			verifyMember(r.psubs, w, t)
+		}
+	}
+}
+
+func TestSublistReverseMatchIssueCases(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		subject string
+		allow   []string
+		want    bool
+	}{
+		{"star-vs-star-literal", "*.*", []string{"foo.*"}, true},
+		{"fwc-vs-star-prefix", ">", []string{"*.foo"}, true},
+		{"no-overlap-token-count", "bar.*", []string{"bar", "bar.*.baz"}, false},
+		{"star-vs-literal", "*", []string{"foo"}, true},
+		{"literal-vs-star", "foo", []string{"*"}, true},
+		{"literal-vs-star-two-tokens", "foo.bar", []string{"*"}, false},
+		{"star-vs-star-trailing", "*.*", []string{"*"}, false},
+		{"star-tail-vs-fwc", "foo.>", []string{"*.bar"}, true},
+		{"star-gt-vs-star-deep", "*.>", []string{"a.b.c"}, true},
+		{"nested-star-levels", "*.*.*", []string{"a.*.c"}, true},
+		{"nested-star-levels-miss", "*.*.*", []string{"a.b"}, false},
+		{"different-literals", "a.*", []string{"b.*"}, false},
+		{"literal-allow-mix", "*.bar", []string{"foo", "foo.bar"}, true},
+		{"literal-allow-mix-miss", "*.baz", []string{"foo", "foo.bar"}, false},
+		{"fwc-allow-literal-query", "foo.bar.baz", []string{"foo.>"}, true},
+		{"fwc-allow-no-match", "bar.baz", []string{"foo.>"}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := NewSublistWithCache()
+			for _, a := range test.allow {
+				s.Insert(newSub(a))
+			}
+			r := s.ReverseMatch(test.subject)
+			got := len(r.psubs) > 0
+			if got != test.want {
+				t.Fatalf("ReverseMatch(%q) over %v: got %v, want %v", test.subject, test.allow, got, test.want)
+			}
+			if want := reverseMatchOverlaps(test.allow[0], test.subject); len(test.allow) == 1 && want != test.want {
+				t.Fatalf("test table inconsistent with reference for %q vs %q", test.subject, test.allow[0])
+			}
+		})
+	}
+}
+
 func TestSublistMatchWithEmptyTokens(t *testing.T) {
 	for _, test := range []struct {
 		name  string

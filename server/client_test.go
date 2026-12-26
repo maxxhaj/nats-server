@@ -5643,3 +5643,16 @@ func TestClientSubscribeWildcardNotCoveredByAllow(t *testing.T) {
 	_, err = sub.NextMsg(time.Second)
 	require_Error(t, err, nats.ErrTimeout)
 }
+
+func TestClientCanSubscribeLeafWildcardAllowed(t *testing.T) {
+	// Leafnode permission checks for wildcard subscriptions must accept any
+	// subscription that overlaps an allowed subject, see nats-io/nats-server#9106.
+	can := func(subj string, allow ...string) bool {
+		c := &client{kind: LEAF}
+		c.setPermissions(&Permissions{Subscribe: &SubjectPermission{Allow: allow}})
+		return c.canSubscribe(subj)
+	}
+	require_True(t, can("*.*", "foo.*"))
+	require_True(t, can(">", "*.foo"))
+	require_False(t, can("bar.*", "bar", "bar.*.baz"))
+}

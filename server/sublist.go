@@ -1805,7 +1805,7 @@ func (s *Sublist) ReverseMatch(subject string) *SublistResult {
 	result := &SublistResult{}
 
 	s.RLock()
-	reverseMatchLevel(s.root, tokens, nil, result)
+	reverseMatchLevel(s.root, tokens, result)
 	// Check for empty result.
 	if len(result.psubs) == 0 && len(result.qsubs) == 0 {
 		result = emptyResult
@@ -1815,44 +1815,51 @@ func (s *Sublist) ReverseMatch(subject string) *SublistResult {
 	return result
 }
 
-func reverseMatchLevel(l *level, toks []string, n *node, results *SublistResult) {
-	if l == nil {
+// reverseMatchLevel collects the subscriptions in level l that overlap the
+// (possibly wildcarded) subject tokens toks. Each subscription node reached
+// after consuming the last token is added to results.
+func reverseMatchLevel(l *level, toks []string, results *SublistResult) {
+	if l == nil || len(toks) == 0 {
 		return
 	}
-	for i, t := range toks {
-		if len(t) == 1 {
-			if t[0] == fwc {
-				getAllNodes(l, results)
-				return
-			} else if t[0] == pwc {
-				for _, n := range l.nodes {
-					reverseMatchLevel(n.next, toks[i+1:], n, results)
-				}
-				if l.pwc != nil {
-					reverseMatchLevel(l.pwc.next, toks[i+1:], n, results)
-				}
-				if l.fwc != nil {
-					getAllNodes(l, results)
-				}
-				return
-			}
-		}
-		// If the sub tree has a fwc at this position, match as well.
-		if l.fwc != nil {
-			getAllNodes(l, results)
-			return
-		} else if l.pwc != nil {
-			reverseMatchLevel(l.pwc.next, toks[i+1:], n, results)
-		}
-		n = l.nodes[t]
-		if n == nil {
-			break
-		}
-		l = n.next
+	t := toks[0]
+	if len(t) == 1 && t[0] == fwc {
+		// '>' in the query overlaps every subscription below this level.
+		getAllNodes(l, results)
+		return
 	}
-	if n != nil {
+	// A '>' subscription at this level matches the remaining query tokens.
+	if l.fwc != nil {
+		addNodeToResults(l.fwc, results)
+	}
+	if len(t) == 1 && t[0] == pwc {
+		// '*' in the query overlaps every literal and '*' child at this level.
+		for _, n := range l.nodes {
+			reverseMatchVisit(n, toks[1:], results)
+		}
+		if l.pwc != nil {
+			reverseMatchVisit(l.pwc, toks[1:], results)
+		}
+		return
+	}
+	// Literal query token: it can match a '*' child and the literal child.
+	if l.pwc != nil {
+		reverseMatchVisit(l.pwc, toks[1:], results)
+	}
+	if n := l.nodes[t]; n != nil {
+		reverseMatchVisit(n, toks[1:], results)
+	}
+}
+
+// reverseMatchVisit handles a subscription node n that matched the current
+// query token. If no query tokens remain, n's subscriptions overlap the query;
+// otherwise descend into n's children with the remaining tokens.
+func reverseMatchVisit(n *node, rest []string, results *SublistResult) {
+	if len(rest) == 0 {
 		addNodeToResults(n, results)
+		return
 	}
+	reverseMatchLevel(n.next, rest, results)
 }
 
 func getAllNodes(l *level, results *SublistResult) {
@@ -1861,6 +1868,7 @@ func getAllNodes(l *level, results *SublistResult) {
 	}
 	if l.pwc != nil {
 		addNodeToResults(l.pwc, results)
+		getAllNodes(l.pwc.next, results)
 	}
 	if l.fwc != nil {
 		addNodeToResults(l.fwc, results)
