@@ -921,13 +921,20 @@ func (c *client) registerWithAccount(acc *Account) error {
 		if rc := c.remoteCluster(); rc != _EMPTY_ && acc.hasLeafNodeCluster(rc) {
 			return ErrLeafNodeLoop
 		}
+		// Cheap early out. The authoritative check is done atomically
+		// with the insertion below, since concurrent logins can all pass this one.
 		if acc.MaxTotalLeafNodesReached() {
 			return ErrTooManyAccountConnections
 		}
 	}
 
-	// Add in new one.
-	if prev := acc.addClient(c); prev == 0 && srv != nil {
+	// Add in new one. For leafnodes the max leafnodes limit is enforced
+	// atomically with the insertion.
+	prev, ok := acc.addClientCheckLeafLimit(c, kind == LEAF)
+	if !ok {
+		return ErrTooManyAccountConnections
+	}
+	if prev == 0 && srv != nil {
 		srv.incActiveAccounts()
 	}
 

@@ -15958,3 +15958,78 @@ func TestLeafNodeReceiveAllowedDoesNotAliasReadBuffer(t *testing.T) {
 		checkCacheHealthy(t, "deny", deny)
 	})
 }
+
+// Concurrent leafnode registrations against an account with max_leafnodes
+// must never exceed the limit: the limit check and the insertion into the
+// account must be atomic, otherwise every racing login can pass the check
+// before any of them increments the leafnode count.
+func TestLeafNodeMaxLeafNodesConcurrentLogins(t *testing.T) {
+	for _, limit := range []int{1, 2} {
+		t.Run(fmt.Sprintf("limit=%d", limit), func(t *testing.T) {
+			cf := createConfFile(t, []byte(fmt.Sprintf(`
+				port: -1
+				accounts {
+					ACC {
+						limits {
+							max_leafnodes: %d
+						}
+					}
+				}
+			`, limit)))
+			s, _ := RunServerWithConfig(cf)
+			defer s.Shutdown()
+
+			acc, err := s.lookupAccount("ACC")
+			require_NoError(t, err)
+
+			const numConns = 32
+			const iterations = 200
+			for i := 0; i < iterations; i++ {
+				conns := make([]*client, numConns)
+				for j := range conns {
+					// registerWithAccount rejects clients without a connection.
+					nc, peer := net.Pipe()
+					conns[j] = &client{kind: LEAF, srv: s, nc: nc}
+					defer peer.Close()
+					defer nc.Close()
+				}
+
+				var wg sync.WaitGroup
+				start := make(chan struct{})
+				var success atomic.Int32
+				var unexpected atomic.Value
+				for j := range conns {
+					wg.Add(1)
+					go func(c *client) {
+						defer wg.Done()
+						<-start
+						if err := c.registerWithAccount(acc); err == nil {
+							success.Add(1)
+						} else if err != ErrTooManyAccountConnections {
+							unexpected.Store(err)
+						}
+					}(conns[j])
+				}
+				close(start)
+				wg.Wait()
+
+				if err, ok := unexpected.Load().(error); ok {
+					t.Fatalf("Iteration %d: unexpected registration error: %v", i, err)
+				}
+				if got := int(success.Load()); got != limit {
+					t.Fatalf("Iteration %d: expected %d successful leafnode registrations, got %d", i, limit, got)
+				}
+				if nl := acc.NumLeafNodes(); nl != limit {
+					t.Fatalf("Iteration %d: expected %d leafnodes in account, got %d", i, limit, nl)
+				}
+
+				// Reset for the next iteration.
+				for _, c := range conns {
+					if prev := acc.removeClient(c); prev == 1 {
+						s.decActiveAccounts()
+					}
+				}
+			}
+		})
+	}
+}

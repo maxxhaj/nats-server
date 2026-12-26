@@ -1210,6 +1210,17 @@ func (a *Account) Interest(subject string) int {
 // addClient keeps our accounting of local active clients or leafnodes updated.
 // Returns previous total.
 func (a *Account) addClient(c *client) int {
+	n, _ := a.addClientCheckLeafLimit(c, false)
+	return n
+}
+
+// addClientCheckLeafLimit is like addClient, but when checkLeafLimit is set and
+// c is a leafnode not yet in the account, the max leafnodes limit is checked
+// under the same account lock as the insertion. If the limit is reached the
+// client is not added and false is returned. This makes the limit check and
+// the increment atomic, so concurrent leafnode logins cannot all pass the check.
+// Returns previous total.
+func (a *Account) addClientCheckLeafLimit(c *client, checkLeafLimit bool) (int, bool) {
 	a.mu.Lock()
 	n := len(a.clients)
 
@@ -1218,12 +1229,18 @@ func (a *Account) addClient(c *client) int {
 	if a.clients == nil {
 		a.clients = make(map[*client]struct{})
 	}
+	if checkLeafLimit && c.kind == LEAF {
+		if _, exists := a.clients[c]; !exists && a.maxTotalLeafNodesReached() {
+			a.mu.Unlock()
+			return n, false
+		}
+	}
 	a.clients[c] = struct{}{}
 
 	// If we did not add it, we are done
 	if n == len(a.clients) {
 		a.mu.Unlock()
-		return n
+		return n, true
 	}
 	if c.kind != CLIENT && c.kind != LEAF {
 		a.sysclients++
@@ -1244,7 +1261,7 @@ func (a *Account) addClient(c *client) int {
 		c.srv.accConnsUpdate(a)
 	}
 
-	return n
+	return n, true
 }
 
 // For registering clusters for remote leafnodes.
